@@ -116,6 +116,16 @@ use std::time;
 
 const SPINTIME: u32 = 100_000; //ns
 
+#[inline]
+fn next_idx(idx: usize, len: usize) -> usize {
+    let next = idx + 1;
+    if next == len {
+        0
+    } else {
+        next
+    }
+}
+
 struct SeatState<T> {
     max: usize,
     val: Option<T>,
@@ -204,7 +214,8 @@ impl<T: Clone + Sync> Seat<T> {
         // NOTE
         // we must extract the value *before* we decrement the number of remaining items otherwise,
         // the object might be replaced by the time we read it!
-        let v = if read + 1 == state.max {
+        let max = state.max;
+        let v = if read + 1 == max {
             // we're the last reader, so we may need to notify the writer there's space in the buf.
             // can be relaxed, since the acquire at the top already guarantees that we'll see
             // updates.
@@ -226,7 +237,11 @@ impl<T: Clone + Sync> Seat<T> {
             v
         };
 
-        self.read.fetch_add(1, atomic::Ordering::AcqRel);
+        if max == 1 {
+            self.read.store(1, atomic::Ordering::Release);
+        } else {
+            self.read.fetch_add(1, atomic::Ordering::AcqRel);
+        }
 
         if let Some(t) = waiting {
             // writer was waiting for us to finish with this
@@ -254,6 +269,7 @@ struct BusInner<T> {
     ring: Vec<Seat<T>>,
     len: usize,
     tail: atomic::AtomicUsize,
+    waiters: atomic::AtomicUsize,
     closed: atomic::AtomicBool,
 }
 
@@ -263,6 +279,7 @@ impl<T> fmt::Debug for BusInner<T> {
             .field("ring", &self.ring)
             .field("len", &self.len)
             .field("tail", &self.tail)
+            .field("waiters", &self.waiters)
             .field("closed", &self.closed)
             .finish()
     }
@@ -275,6 +292,9 @@ impl<T> fmt::Debug for BusInner<T> {
 /// receiver will return a disconnected error.
 pub struct Bus<T> {
     state: Arc<BusInner<T>>,
+
+    // cached producer tail index (sole writer)
+    tail: usize,
 
     // current number of readers
     readers: usize,
@@ -331,6 +351,7 @@ impl<T> Bus<T> {
         let inner = Arc::new(BusInner {
             ring: (0..len).map(|_| Seat::default()).collect(),
             tail: atomic::AtomicUsize::new(0),
+            waiters: atomic::AtomicUsize::new(0),
             closed: atomic::AtomicBool::new(false),
             len,
         });
@@ -354,6 +375,7 @@ impl<T> Bus<T> {
 
         Bus {
             state: inner,
+            tail: 0,
             readers: 0,
             rleft: iter::repeat(0).take(len).collect(),
             leaving: mpsc::unbounded(),
@@ -383,14 +405,14 @@ impl<T> Bus<T> {
     ///
     /// Note that broadcasts will succeed even if there are no consumers!
     fn broadcast_inner(&mut self, val: T, block: bool) -> Result<(), T> {
-        let tail = self.state.tail.load(atomic::Ordering::Relaxed);
+        let tail = self.tail;
 
         // we want to check if the next element over is free to ensure that we always leave one
         // empty space between the head and the tail. This is necessary so that readers can
         // distinguish between an empty and a full list. If the fence seat is free, the seat at
         // tail must also be free, which is simple enough to show by induction (exercise for the
         // reader).
-        let fence = (tail + 1) % self.state.len;
+        let fence = next_idx(tail, self.state.len);
 
         let spintime = time::Duration::new(0, SPINTIME);
 
@@ -414,7 +436,7 @@ impl<T> Bus<T> {
                 self.readers -= 1;
                 while left != tail {
                     self.rleft[left] += 1;
-                    left = (left + 1) % self.state.len
+                    left = next_idx(left, self.state.len);
                 }
             }
 
@@ -469,22 +491,31 @@ impl<T> Bus<T> {
         }
         self.rleft[tail] = 0;
         // now tell readers that they can read
-        let tail = (tail + 1) % self.state.len;
+        let tail = fence;
+        self.tail = tail;
         self.state.tail.store(tail, atomic::Ordering::Release);
 
         // unblock any blocked receivers
-        while let Ok((t, at)) = self.waiting.1.try_recv() {
-            // the only readers we can't unblock are those that have already absorbed the
-            // broadcast we just made, since they are blocking on the *next* broadcast
-            if at == tail {
-                self.cache.push((t, at))
-            } else {
-                self.unpark.send(t).unwrap();
+        if self.state.waiters.load(atomic::Ordering::Acquire) != 0 {
+            while let Ok((t, at)) = self.waiting.1.try_recv() {
+                self.state.waiters.fetch_sub(1, atomic::Ordering::Relaxed);
+                // the only readers we can't unblock are those that have already absorbed the
+                // broadcast we just made, since they are blocking on the *next* broadcast
+                if at == tail {
+                    self.cache.push((t, at))
+                } else {
+                    self.unpark.send(t).unwrap();
+                }
             }
-        }
-        for w in self.cache.drain(..) {
-            // fine to do here because it is guaranteed not to block
-            self.waiting.0.send(w).unwrap();
+            if !self.cache.is_empty() {
+                self.state
+                    .waiters
+                    .fetch_add(self.cache.len(), atomic::Ordering::Relaxed);
+                for w in self.cache.drain(..) {
+                    // fine to do here because it is guaranteed not to block
+                    self.waiting.0.send(w).unwrap();
+                }
+            }
         }
 
         Ok(())
@@ -560,7 +591,8 @@ impl<T> Bus<T> {
 
         BusReader {
             bus: Arc::clone(&self.state),
-            head: self.state.tail.load(atomic::Ordering::Relaxed),
+            head: self.tail,
+            cached_tail: self.tail,
             leaving: self.leaving.0.clone(),
             waiting: self.waiting.0.clone(),
             closed: false,
@@ -635,6 +667,7 @@ enum RecvCondition {
 pub struct BusReader<T> {
     bus: Arc<BusInner<T>>,
     head: usize,
+    cached_tail: usize,
     leaving: mpsc::Sender<usize>,
     waiting: mpsc::Sender<(thread::Thread, usize)>,
     closed: bool,
@@ -664,76 +697,81 @@ impl<T: Clone + Sync> BusReader<T> {
             return Err(std_mpsc::RecvTimeoutError::Disconnected);
         }
 
-        let start = match block {
-            RecvCondition::Timeout(_) => Some(time::Instant::now()),
-            _ => None,
-        };
+        if self.head == self.cached_tail {
+            let start = match block {
+                RecvCondition::Timeout(_) => Some(time::Instant::now()),
+                _ => None,
+            };
 
-        let spintime = time::Duration::new(0, SPINTIME);
+            let spintime = time::Duration::new(0, SPINTIME);
 
-        let mut was_closed = false;
-        let mut sw = SpinWait::new();
-        let mut first = true;
-        loop {
-            let tail = self.bus.tail.load(atomic::Ordering::Acquire);
-            if tail != self.head {
-                break;
-            }
-
-            // buffer is empty, check whether it's closed.
-            // relaxed is fine since Bus.drop does an acquire/release on tail
-            if self.bus.closed.load(atomic::Ordering::Relaxed) {
-                // we need to check again that there's nothing in the bus, otherwise we might have
-                // missed a write between when we did the read of .tail above and when we read
-                // .closed here
-                if !was_closed {
-                    was_closed = true;
-                    continue;
+            let mut was_closed = false;
+            let mut sw = SpinWait::new();
+            let mut first = true;
+            loop {
+                let tail = self.bus.tail.load(atomic::Ordering::Acquire);
+                if tail != self.head {
+                    self.cached_tail = tail;
+                    break;
                 }
 
-                // the bus is closed, and we didn't miss anything!
-                self.closed = true;
-                return Err(std_mpsc::RecvTimeoutError::Disconnected);
-            }
+                // buffer is empty, check whether it's closed.
+                // relaxed is fine since Bus.drop does an acquire/release on tail
+                if self.bus.closed.load(atomic::Ordering::Relaxed) {
+                    // we need to check again that there's nothing in the bus, otherwise we might have
+                    // missed a write between when we did the read of .tail above and when we read
+                    // .closed here
+                    if !was_closed {
+                        was_closed = true;
+                        continue;
+                    }
 
-            // not closed, should we block?
-            if let RecvCondition::Try = block {
-                return Err(std_mpsc::RecvTimeoutError::Timeout);
-            }
-
-            // park and tell writer to notify on write
-            if first {
-                if let Err(..) = self.waiting.send((thread::current(), self.head)) {
-                    // writer has gone away, but somehow we _just_ missed the close signal (in
-                    // self.bus.closed). iterate again to ensure the channel is _actually_ empty.
-                    atomic::fence(atomic::Ordering::SeqCst);
-                    continue;
+                    // the bus is closed, and we didn't miss anything!
+                    self.closed = true;
+                    return Err(std_mpsc::RecvTimeoutError::Disconnected);
                 }
-                first = false;
-            }
 
-            if !sw.spin() {
-                match block {
-                    RecvCondition::Timeout(t) => {
-                        match t.checked_sub(start.as_ref().unwrap().elapsed()) {
-                            Some(left) => {
-                                if left < spintime {
-                                    thread::park_timeout(left);
-                                } else {
-                                    thread::park_timeout(spintime);
+                // not closed, should we block?
+                if let RecvCondition::Try = block {
+                    return Err(std_mpsc::RecvTimeoutError::Timeout);
+                }
+
+                // park and tell writer to notify on write
+                if first {
+                    self.bus.waiters.fetch_add(1, atomic::Ordering::SeqCst);
+                    if let Err(..) = self.waiting.send((thread::current(), self.head)) {
+                        self.bus.waiters.fetch_sub(1, atomic::Ordering::Relaxed);
+                        // writer has gone away, but somehow we _just_ missed the close signal (in
+                        // self.bus.closed). iterate again to ensure the channel is _actually_ empty.
+                        atomic::fence(atomic::Ordering::SeqCst);
+                        continue;
+                    }
+                    first = false;
+                }
+
+                if !sw.spin() {
+                    match block {
+                        RecvCondition::Timeout(t) => {
+                            match t.checked_sub(start.as_ref().unwrap().elapsed()) {
+                                Some(left) => {
+                                    if left < spintime {
+                                        thread::park_timeout(left);
+                                    } else {
+                                        thread::park_timeout(spintime);
+                                    }
+                                }
+                                None => {
+                                    // So, the wake-up thread is still going to try to wake us up later
+                                    // since we sent thread::current() above, but that's fine.
+                                    return Err(std_mpsc::RecvTimeoutError::Timeout);
                                 }
                             }
-                            None => {
-                                // So, the wake-up thread is still going to try to wake us up later
-                                // since we sent thread::current() above, but that's fine.
-                                return Err(std_mpsc::RecvTimeoutError::Timeout);
-                            }
                         }
+                        RecvCondition::Block => {
+                            thread::park_timeout(spintime);
+                        }
+                        RecvCondition::Try => unreachable!(),
                     }
-                    RecvCondition::Block => {
-                        thread::park_timeout(spintime);
-                    }
-                    RecvCondition::Try => unreachable!(),
                 }
             }
         }
@@ -742,7 +780,7 @@ impl<T: Clone + Sync> BusReader<T> {
         let ret = self.bus.ring[head].take();
 
         // safe because len is read-only
-        self.head = (head + 1) % self.bus.len;
+        self.head = next_idx(head, self.bus.len);
         Ok(ret)
     }
 
@@ -944,6 +982,9 @@ impl<T> AtomicOption<T> {
     }
 
     fn take(&self) -> Option<Box<T>> {
+        if self.ptr.load(atomic::Ordering::Acquire).is_null() {
+            return None;
+        }
         self.swap(None)
     }
 }
