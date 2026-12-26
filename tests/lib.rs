@@ -265,3 +265,73 @@ fn test_busy() {
     t2.join().unwrap();
     assert!(true);
 }
+
+#[test]
+fn ring_wraparound_cached_tail_and_disconnect() {
+    for &cap in &[1usize, 2, 3, 7, 16] {
+        let mut tx = bus::Bus::new(cap);
+        let mut rx1 = tx.add_rx();
+        let mut rx2 = tx.add_rx();
+
+        for round in 0..50usize {
+            for j in 0..cap {
+                let v = round * cap + j;
+                assert_eq!(tx.try_broadcast(v), Ok(()));
+            }
+            assert_eq!(tx.try_broadcast(usize::MAX), Err(usize::MAX));
+            for j in 0..cap {
+                let v = round * cap + j;
+                assert_eq!(rx1.try_recv(), Ok(v));
+            }
+            for j in 0..cap {
+                let v = round * cap + j;
+                assert_eq!(rx2.try_recv(), Ok(v));
+            }
+            assert_eq!(rx1.try_recv(), Err(mpsc::TryRecvError::Empty));
+            assert_eq!(rx2.try_recv(), Err(mpsc::TryRecvError::Empty));
+        }
+
+        // Fill once more, then drop the sender and verify buffered items drain
+        // before Disconnected is reported.
+        for j in 0..cap {
+            assert_eq!(tx.try_broadcast(10_000 + j), Ok(()));
+        }
+        drop(tx);
+        for j in 0..cap {
+            assert_eq!(rx1.try_recv(), Ok(10_000 + j));
+            assert_eq!(rx2.try_recv(), Ok(10_000 + j));
+        }
+        assert_eq!(rx1.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert_eq!(rx2.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn blocked_recv_wakeup_handoff() {
+    use std::thread;
+
+    let mut tx = bus::Bus::new(1);
+    let mut rx1 = tx.add_rx();
+    let mut rx2 = tx.add_rx();
+
+    let h1 = thread::spawn(move || {
+        for i in 0..500usize {
+            assert_eq!(rx1.recv(), Ok(i));
+        }
+        assert_eq!(rx1.recv(), Err(mpsc::RecvError));
+    });
+    let h2 = thread::spawn(move || {
+        for i in 0..500usize {
+            assert_eq!(rx2.recv(), Ok(i));
+        }
+        assert_eq!(rx2.recv(), Err(mpsc::RecvError));
+    });
+
+    for i in 0..500usize {
+        tx.broadcast(i);
+    }
+    drop(tx);
+    h1.join().unwrap();
+    h2.join().unwrap();
+}
