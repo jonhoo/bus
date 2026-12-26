@@ -269,7 +269,6 @@ struct BusInner<T> {
     ring: Vec<Seat<T>>,
     len: usize,
     tail: atomic::AtomicUsize,
-    waiters: atomic::AtomicUsize,
     closed: atomic::AtomicBool,
 }
 
@@ -279,7 +278,6 @@ impl<T> fmt::Debug for BusInner<T> {
             .field("ring", &self.ring)
             .field("len", &self.len)
             .field("tail", &self.tail)
-            .field("waiters", &self.waiters)
             .field("closed", &self.closed)
             .finish()
     }
@@ -351,7 +349,6 @@ impl<T> Bus<T> {
         let inner = Arc::new(BusInner {
             ring: (0..len).map(|_| Seat::default()).collect(),
             tail: atomic::AtomicUsize::new(0),
-            waiters: atomic::AtomicUsize::new(0),
             closed: atomic::AtomicBool::new(false),
             len,
         });
@@ -496,26 +493,18 @@ impl<T> Bus<T> {
         self.state.tail.store(tail, atomic::Ordering::Release);
 
         // unblock any blocked receivers
-        if self.state.waiters.load(atomic::Ordering::Acquire) != 0 {
-            while let Ok((t, at)) = self.waiting.1.try_recv() {
-                self.state.waiters.fetch_sub(1, atomic::Ordering::Relaxed);
-                // the only readers we can't unblock are those that have already absorbed the
-                // broadcast we just made, since they are blocking on the *next* broadcast
-                if at == tail {
-                    self.cache.push((t, at))
-                } else {
-                    self.unpark.send(t).unwrap();
-                }
+        while let Ok((t, at)) = self.waiting.1.try_recv() {
+            // the only readers we can't unblock are those that have already absorbed the
+            // broadcast we just made, since they are blocking on the *next* broadcast
+            if at == tail {
+                self.cache.push((t, at))
+            } else {
+                self.unpark.send(t).unwrap();
             }
-            if !self.cache.is_empty() {
-                self.state
-                    .waiters
-                    .fetch_add(self.cache.len(), atomic::Ordering::Relaxed);
-                for w in self.cache.drain(..) {
-                    // fine to do here because it is guaranteed not to block
-                    self.waiting.0.send(w).unwrap();
-                }
-            }
+        }
+        for w in self.cache.drain(..) {
+            // fine to do here because it is guaranteed not to block
+            self.waiting.0.send(w).unwrap();
         }
 
         Ok(())
@@ -738,9 +727,7 @@ impl<T: Clone + Sync> BusReader<T> {
 
                 // park and tell writer to notify on write
                 if first {
-                    self.bus.waiters.fetch_add(1, atomic::Ordering::SeqCst);
                     if let Err(..) = self.waiting.send((thread::current(), self.head)) {
-                        self.bus.waiters.fetch_sub(1, atomic::Ordering::Relaxed);
                         // writer has gone away, but somehow we _just_ missed the close signal (in
                         // self.bus.closed). iterate again to ensure the channel is _actually_ empty.
                         atomic::fence(atomic::Ordering::SeqCst);
